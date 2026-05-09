@@ -1,0 +1,5 @@
+.env
+*.log
+/go-llm-gateway
+/bin/
+.DS_Store
