@@ -1,5 +1,9 @@
 # go-llm-gateway
 
+[![CI](https://github.com/shubhambakre/go-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shubhambakre/go-llm-gateway/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/go-1.22%2B-00ADD8?logo=go)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A production API gateway for LLM requests, written in Go. Drop it in front of any OpenAI-compatible endpoint to get rate limiting, cost tracking, structured logging, and automatic model failover — with zero external dependencies.
 
 ---
