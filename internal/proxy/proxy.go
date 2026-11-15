@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/shubhambakre/go-llm-gateway/internal/cache"
 	"github.com/shubhambakre/go-llm-gateway/internal/config"
 	"github.com/shubhambakre/go-llm-gateway/internal/tracking"
 )
@@ -19,27 +20,60 @@ type Proxy struct {
 	primary  config.ModelConfig
 	fallback *config.ModelConfig
 	tracker  *tracking.Tracker
+	cache    *cache.Cache
 	client   *http.Client
 }
 
-// New creates a Proxy with the given primary and optional fallback model.
-func New(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker) *Proxy {
+// New creates a Proxy with the given primary, optional fallback model, and response cache.
+func New(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker, respCache *cache.Cache) *Proxy {
 	return &Proxy{
 		primary:  primary,
 		fallback: fallback,
 		tracker:  tracker,
+		cache:    respCache,
 		client: &http.Client{
 			Timeout: 120 * time.Second,
 		},
 	}
 }
 
-// ServeHTTP implements http.Handler — forwards the request, handles fallback on failure.
+// isStreamRequest checks if the request body requests server-sent events ("stream": true).
+func isStreamRequest(body []byte) bool {
+	var req struct {
+		Stream bool `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err == nil {
+		return req.Stream
+	}
+	return false
+}
+
+// ServeHTTP implements http.Handler — forwards the request, handles fallback and streaming.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
 		return
+	}
+
+	stream := isStreamRequest(body)
+
+	// Check cache for non-streaming requests
+	var cacheKey string
+	if !stream && p.cache != nil {
+		cacheKey = cache.Key(body)
+		if entry, hit := p.cache.Get(cacheKey); hit {
+			for k, vs := range entry.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("X-Cache", "HIT")
+			w.WriteHeader(entry.StatusCode)
+			w.Write(entry.Body)
+			slog.Debug("cache hit", "key", cacheKey[:12])
+			return
+		}
 	}
 
 	// Rewrite the model field in the body to match the configured upstream model name.
@@ -65,6 +99,45 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	if stream {
+		p.handleStream(w, resp, upstreamName)
+		return
+	}
+
+	p.handleUnary(w, resp, upstreamName, cacheKey)
+}
+
+func (p *Proxy) handleStream(w http.ResponseWriter, resp *http.Response, upstreamName string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, `{"error":"streaming unsupported by server"}`, http.StatusInternalServerError)
+		return
+	}
+
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set("X-Cache", "BYPASS")
+	w.WriteHeader(resp.StatusCode)
+	flusher.Flush()
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			w.Write(buf[:n])
+			flusher.Flush()
+		}
+		if err != nil {
+			break
+		}
+	}
+	p.tracker.Record(upstreamName, 0, 0, resp.StatusCode >= 400)
+}
+
+func (p *Proxy) handleUnary(w http.ResponseWriter, resp *http.Response, upstreamName, cacheKey string) {
 	respBody, _ := io.ReadAll(resp.Body)
 
 	// Track token usage from the response
@@ -81,12 +154,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.tracker.Record(upstreamName, 0, 0, isError)
 	}
 
+	// Cache successful responses
+	if !isError && p.cache != nil && cacheKey != "" {
+		p.cache.Set(cacheKey, resp.StatusCode, resp.Header, respBody)
+	}
+
 	// Forward upstream headers and body back to the client
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
+	w.Header().Set("X-Cache", "MISS")
 	w.WriteHeader(resp.StatusCode)
 	w.Write(respBody)
 }

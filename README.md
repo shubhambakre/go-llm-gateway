@@ -46,9 +46,9 @@ Client Request
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/v1/chat/completions` | OpenAI-compatible proxy (rate-limited, logged) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible proxy (streaming SSE, cached, rate-limited) |
 | `GET`  | `/health` | Health check |
-| `GET`  | `/metrics` | Per-model token counts and estimated USD spend |
+| `GET`  | `/metrics` | Per-model token counts, estimated USD spend, and cache hit/miss stats |
 
 ---
 

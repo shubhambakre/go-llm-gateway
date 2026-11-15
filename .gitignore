@@ -1,5 +1,18 @@
+# Binaries
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.out
+*.test
+
+# Environment files
 .env
-*.log
-/go-llm-gateway
-/bin/
+.env.local
+
+# OS files
 .DS_Store
