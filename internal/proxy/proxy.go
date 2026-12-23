@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shubhambakre/go-llm-gateway/internal/cache"
 	"github.com/shubhambakre/go-llm-gateway/internal/config"
 	"github.com/shubhambakre/go-llm-gateway/internal/tracking"
 )
@@ -20,16 +21,17 @@ type Proxy struct {
 	primary  config.ModelConfig
 	fallback *config.ModelConfig
 	tracker  *tracking.Tracker
+	cache    *cache.Cache
 	client   *http.Client
 }
 
-// New creates a Proxy with a default 30s upstream timeout.
-func New(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker) *Proxy {
-	return NewWithTimeout(primary, fallback, tracker, 30*time.Second)
+// New creates a Proxy with a default 30s upstream timeout and optional response cache.
+func New(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker, respCache *cache.Cache) *Proxy {
+	return NewWithTimeout(primary, fallback, tracker, respCache, 30*time.Second)
 }
 
 // NewWithTimeout creates a Proxy with an explicit per-attempt upstream timeout.
-func NewWithTimeout(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker, timeout time.Duration) *Proxy {
+func NewWithTimeout(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker, respCache *cache.Cache, timeout time.Duration) *Proxy {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -37,6 +39,7 @@ func NewWithTimeout(primary config.ModelConfig, fallback *config.ModelConfig, tr
 		primary:  primary,
 		fallback: fallback,
 		tracker:  tracker,
+		cache:    respCache,
 		client: &http.Client{
 			Timeout: timeout,
 		},
@@ -49,7 +52,18 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-// ServeHTTP implements http.Handler — forwards the request, failing over once on 5xx/timeout.
+// isStreamRequest checks if the request body requests server-sent events ("stream": true).
+func isStreamRequest(body []byte) bool {
+	var req struct {
+		Stream bool `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err == nil {
+		return req.Stream
+	}
+	return false
+}
+
+// ServeHTTP implements http.Handler — handles caching, streaming SSE, and single-hop failover.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -57,7 +71,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rewrite the model field in the body to match the configured upstream model name.
+	stream := isStreamRequest(body)
+
+	var cacheKey string
+	if !stream && p.cache != nil {
+		cacheKey = cache.Key(body)
+		if entry, hit := p.cache.Get(cacheKey); hit {
+			for k, vs := range entry.Header {
+				if strings.EqualFold(k, "Content-Length") {
+					continue
+				}
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("X-Cache", "HIT")
+			w.WriteHeader(entry.StatusCode)
+			_, _ = w.Write(entry.Body)
+			slog.Debug("cache hit", "key", cacheKey[:12])
+			return
+		}
+	}
+
 	primaryBody := rewriteModel(body, p.primary.Name)
 	failoverUsed := false
 
@@ -79,13 +114,55 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	if stream {
+		p.handleStream(w, resp, upstreamName, failoverUsed)
+		return
+	}
+	p.handleUnary(w, resp, upstreamName, cacheKey, failoverUsed)
+}
+
+func (p *Proxy) handleStream(w http.ResponseWriter, resp *http.Response, upstreamName string, failoverUsed bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported by server")
+		return
+	}
+
+	for k, vs := range resp.Header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set("X-Cache", "BYPASS")
+	w.Header().Set("X-Gateway-Upstream", upstreamName)
+	w.Header().Set("X-Gateway-Failover", fmt.Sprintf("%t", failoverUsed))
+	w.WriteHeader(resp.StatusCode)
+	flusher.Flush()
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			_, _ = w.Write(buf[:n])
+			flusher.Flush()
+		}
+		if err != nil {
+			break
+		}
+	}
+	p.tracker.Record(upstreamName, 0, 0, resp.StatusCode >= 400)
+}
+
+func (p *Proxy) handleUnary(w http.ResponseWriter, resp *http.Response, upstreamName, cacheKey string, failoverUsed bool) {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "failed to read upstream response")
 		return
 	}
 
-	// Track token usage from the response.
 	var usage struct {
 		Usage *struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -99,7 +176,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.tracker.Record(upstreamName, 0, 0, isError)
 	}
 
-	// Forward upstream headers cleanly (skip Content-Length so net/http writes exact byte length).
+	if !isError && p.cache != nil && cacheKey != "" {
+		p.cache.Set(cacheKey, resp.StatusCode, resp.Header, respBody)
+	}
+
 	for k, vs := range resp.Header {
 		if strings.EqualFold(k, "Content-Length") {
 			continue
@@ -108,17 +188,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(k, v)
 		}
 	}
+	w.Header().Set("X-Cache", "MISS")
 	w.Header().Set("X-Gateway-Upstream", upstreamName)
-	if failoverUsed {
-		w.Header().Set("X-Gateway-Failover", "true")
-	} else {
-		w.Header().Set("X-Gateway-Failover", "false")
-	}
+	w.Header().Set("X-Gateway-Failover", fmt.Sprintf("%t", failoverUsed))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
 
-// forward sends body to the given model's upstream endpoint.
 func (p *Proxy) forward(body []byte, origReq *http.Request, model config.ModelConfig) (*http.Response, string, error) {
 	url := model.BaseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(origReq.Context(), http.MethodPost, url, bytes.NewReader(body))
@@ -129,7 +205,6 @@ func (p *Proxy) forward(body []byte, origReq *http.Request, model config.ModelCo
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+model.APIKey)
 
-	// Forward caller-supplied headers (e.g. trace IDs) while avoiding duplicates/conflicts.
 	for k, vs := range origReq.Header {
 		if strings.EqualFold(k, "Authorization") ||
 			strings.EqualFold(k, "Content-Type") ||
@@ -153,7 +228,6 @@ func (p *Proxy) forward(body []byte, origReq *http.Request, model config.ModelCo
 	return resp, model.Name, nil
 }
 
-// rewriteModel replaces the "model" field in a JSON body with the given name.
 func rewriteModel(body []byte, modelName string) []byte {
 	var m map[string]any
 	if err := json.Unmarshal(body, &m); err != nil {

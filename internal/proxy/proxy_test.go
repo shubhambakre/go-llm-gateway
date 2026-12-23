@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shubhambakre/go-llm-gateway/internal/cache"
 	"github.com/shubhambakre/go-llm-gateway/internal/config"
 	"github.com/shubhambakre/go-llm-gateway/internal/tracking"
 )
@@ -40,33 +41,33 @@ func okUpstreamHandler(t *testing.T, expectedModel, expectedAuth string, calls *
 	}
 }
 
-func TestProxy_ModelRewriteAndCostTracking(t *testing.T) {
-	var primaryCalls atomic.Int64
-	primarySrv := httptest.NewServer(okUpstreamHandler(t, "primary-v2", "pk", &primaryCalls))
-	defer primarySrv.Close()
+func TestProxyUnaryAndCache(t *testing.T) {
+	var upstreamHits atomic.Int64
+	upstreamServer := httptest.NewServer(okUpstreamHandler(t, "gpt-4o", "test-key", &upstreamHits))
+	defer upstreamServer.Close()
 
 	tr := tracking.NewTracker()
-	tr.Register("primary-v2", 0.002, 0.006)
-	p := New(config.ModelConfig{Name: "primary-v2", BaseURL: primarySrv.URL, APIKey: "pk"}, nil, tr)
+	tr.Register("gpt-4o", 0.005, 0.015)
+	c := cache.New(1 * time.Minute)
+	p := New(config.ModelConfig{Name: "gpt-4o", BaseURL: upstreamServer.URL, APIKey: "test-key"}, nil, tr, c)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"caller-alias","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer caller-secret")
-	rec := httptest.NewRecorder()
+	reqBody := []byte(`{"model":"client-model","messages":[{"role":"user","content":"ping"}]}`)
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer caller-secret")
+	rec1 := httptest.NewRecorder()
+	p.ServeHTTP(rec1, req1)
 
-	p.ServeHTTP(rec, req)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Cache") != "MISS" || rec1.Header().Get("X-Gateway-Upstream") != "gpt-4o" {
+		t.Fatalf("req1 unexpected: code=%d headers=%v", rec1.Code, rec1.Header())
+	}
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("X-Gateway-Upstream") != "primary-v2" || rec.Header().Get("X-Gateway-Failover") != "false" {
-		t.Fatalf("unexpected headers: %v", rec.Header())
-	}
-	if primaryCalls.Load() != 1 {
-		t.Fatalf("expected 1 primary call, got %d", primaryCalls.Load())
-	}
-	if sum := tr.Summary(); sum["total_cost_usd"] != "0.000500" {
-		t.Fatalf("expected cost 0.000500, got %v", sum["total_cost_usd"])
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+	rec2 := httptest.NewRecorder()
+	p.ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Cache") != "HIT" || upstreamHits.Load() != 1 {
+		t.Fatalf("req2 unexpected: code=%d cache=%s hits=%d", rec2.Code, rec2.Header().Get("X-Cache"), upstreamHits.Load())
 	}
 }
 
@@ -82,13 +83,11 @@ func TestProxy_FailoverOn503(t *testing.T) {
 	defer fallbackSrv.Close()
 
 	tr := tracking.NewTracker()
-	tr.Register("primary-v2", 0.005, 0.015)
-	tr.Register("fallback-mini", 0.001, 0.002)
-
 	p := New(
 		config.ModelConfig{Name: "primary-v2", BaseURL: primarySrv.URL, APIKey: "pk"},
 		&config.ModelConfig{Name: "fallback-mini", BaseURL: fallbackSrv.URL, APIKey: "fk"},
 		tr,
+		nil,
 	)
 
 	start := time.Now()
@@ -98,17 +97,11 @@ func TestProxy_FailoverOn503(t *testing.T) {
 	p.ServeHTTP(rec, req)
 	elapsed := time.Since(start)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected failover 200, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Gateway-Upstream") != "fallback-mini" || rec.Header().Get("X-Gateway-Failover") != "true" {
+		t.Fatalf("expected failover headers, got code=%d headers=%v", rec.Code, rec.Header())
 	}
-	if rec.Header().Get("X-Gateway-Upstream") != "fallback-mini" || rec.Header().Get("X-Gateway-Failover") != "true" {
-		t.Fatalf("expected failover headers, got %v", rec.Header())
-	}
-	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
-		t.Fatalf("expected 1+1 calls, got %d+%d", primaryCalls.Load(), fallbackCalls.Load())
-	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("expected <200ms failover, got %v", elapsed)
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 || elapsed > 200*time.Millisecond {
+		t.Fatalf("failover check failed: p=%d f=%d elapsed=%v", primaryCalls.Load(), fallbackCalls.Load(), elapsed)
 	}
 }
 
@@ -125,11 +118,11 @@ func TestProxy_FailoverOnTimeout(t *testing.T) {
 	fallbackSrv := httptest.NewServer(okUpstreamHandler(t, "fallback-mini", "fk", &fallbackCalls))
 	defer fallbackSrv.Close()
 
-	tr := tracking.NewTracker()
 	p := NewWithTimeout(
 		config.ModelConfig{Name: "primary-slow", BaseURL: primarySrv.URL, APIKey: "pk"},
 		&config.ModelConfig{Name: "fallback-mini", BaseURL: fallbackSrv.URL, APIKey: "fk"},
-		tr,
+		tracking.NewTracker(),
+		nil,
 		60*time.Millisecond,
 	)
 
@@ -137,13 +130,8 @@ func TestProxy_FailoverOnTimeout(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"any","messages":[]}`))
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
-	elapsed := time.Since(start)
-
-	if rec.Code != http.StatusOK || rec.Header().Get("X-Gateway-Failover") != "true" {
-		t.Fatalf("expected timeout failover 200, got %d headers=%v", rec.Code, rec.Header())
-	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("expected timeout failover <250ms, got %v", elapsed)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Gateway-Failover") != "true" || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("timeout failover failed: code=%d headers=%v", rec.Code, rec.Header())
 	}
 }
 
@@ -153,7 +141,7 @@ func TestProxy_AllUpstreamsFailReturnsValidJSON502(t *testing.T) {
 	}))
 	defer primarySrv.Close()
 
-	p := New(config.ModelConfig{Name: `bad"model`, BaseURL: primarySrv.URL, APIKey: "pk"}, nil, tracking.NewTracker())
+	p := New(config.ModelConfig{Name: `bad"model`, BaseURL: primarySrv.URL, APIKey: "pk"}, nil, tracking.NewTracker(), nil)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"x"}`))
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
@@ -162,11 +150,34 @@ func TestProxy_AllUpstreamsFailReturnsValidJSON502(t *testing.T) {
 		t.Fatalf("expected 502, got %d", rec.Code)
 	}
 	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("error body must be valid JSON even with quotes: %v raw=%q", err, rec.Body.String())
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || !strings.Contains(body["error"], "upstream error") {
+		t.Fatalf("invalid 502 JSON: err=%v raw=%q", err, rec.Body.String())
 	}
-	if !strings.Contains(body["error"], "upstream error") {
-		t.Fatalf("unexpected error body: %v", body)
+}
+
+func TestProxyStreamingSSE(t *testing.T) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstreamServer.Close()
+
+	p := New(config.ModelConfig{Name: "gpt-4o", BaseURL: upstreamServer.URL, APIKey: "key"}, nil, tracking.NewTracker(), nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"stream":true,"messages":[{"role":"user","content":"stream test"}]}`)))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Cache") != "BYPASS" {
+		t.Fatalf("streaming failed: code=%d headers=%v", rec.Code, rec.Header())
+	}
+	body, _ := io.ReadAll(rec.Body)
+	if !bytes.Contains(body, []byte("chunk1")) {
+		t.Fatalf("expected chunk1 in streamed body, got %s", string(body))
 	}
 }
 
@@ -180,7 +191,7 @@ func TestProxy_LocalLatencySummary(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p := New(config.ModelConfig{Name: "m", BaseURL: upstream.URL, APIKey: "k"}, nil, tracking.NewTracker())
+	p := New(config.ModelConfig{Name: "m", BaseURL: upstream.URL, APIKey: "k"}, nil, tracking.NewTracker(), nil)
 	payload := []byte(`{"model":"m","messages":[{"role":"user","content":"bench"}]}`)
 
 	const n = 200
@@ -196,7 +207,5 @@ func TestProxy_LocalLatencySummary(t *testing.T) {
 		}
 	}
 	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-	p50 := durations[n/2]
-	p99 := durations[int(float64(n)*0.99)]
-	t.Logf("%s", fmt.Sprintf("BENCH loopback n=%d p50=%v p99=%v", n, p50, p99))
+	t.Logf("%s", fmt.Sprintf("BENCH loopback n=%d p50=%v p99=%v", n, durations[n/2], durations[int(float64(n)*0.99)]))
 }

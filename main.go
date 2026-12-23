@@ -1,18 +1,25 @@
 // go-llm-gateway: a production API gateway for LLM requests.
 //
 // Provides token-bucket rate limiting, per-model cost tracking,
-// structured JSON logging, and primary/fallback model routing —
-// all behind an OpenAI-compatible /v1/chat/completions endpoint.
+// in-memory response caching, real-time SSE streaming passthrough,
+// structured JSON logging, graceful shutdown, and primary/fallback
+// model routing behind an OpenAI-compatible /v1/chat/completions endpoint.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/shubhambakre/go-llm-gateway/internal/cache"
 	"github.com/shubhambakre/go-llm-gateway/internal/config"
 	"github.com/shubhambakre/go-llm-gateway/internal/middleware"
 	"github.com/shubhambakre/go-llm-gateway/internal/proxy"
@@ -20,13 +27,11 @@ import (
 )
 
 func main() {
-	// ── Config ────────────────────────────────────────────────────────────────
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
 
-	// ── Logger ────────────────────────────────────────────────────────────────
 	logLevel := slog.LevelInfo
 	switch cfg.LogLevel {
 	case "debug":
@@ -38,42 +43,39 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel})))
 
-	// ── Cost tracker ─────────────────────────────────────────────────────────
 	tracker := tracking.NewTracker()
 	tracker.Register(cfg.Primary.Name, cfg.Primary.CostPer1KIn, cfg.Primary.CostPer1KOut)
 	if cfg.Fallback != nil {
 		tracker.Register(cfg.Fallback.Name, cfg.Fallback.CostPer1KIn, cfg.Fallback.CostPer1KOut)
 	}
 
-	// ── Rate limiter ──────────────────────────────────────────────────────────
+	respCache := cache.New(5 * time.Minute)
 	rateLimiter := middleware.NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
+	llmProxy := proxy.NewWithTimeout(cfg.Primary, cfg.Fallback, tracker, respCache, cfg.UpstreamTimeout)
 
-	// ── Proxy ─────────────────────────────────────────────────────────────────
-	llmProxy := proxy.NewWithTimeout(cfg.Primary, cfg.Fallback, tracker, cfg.UpstreamTimeout)
-
-	// ── Routes ────────────────────────────────────────────────────────────────
 	mux := http.NewServeMux()
-
-	// OpenAI-compatible chat completions endpoint
 	mux.Handle("POST /v1/chat/completions",
 		rateLimiter.RateLimit(
 			middleware.RequestLogger(llmProxy),
 		),
 	)
 
-	// Health check
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "gateway": "go-llm-gateway"})
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":  "ok",
+			"gateway": "go-llm-gateway",
+		})
 	})
 
-	// Cost and usage summary
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(tracker.Summary())
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"usage": tracker.Summary(),
+			"cache": respCache.Stats(),
+		})
 	})
 
-	// ── Server ────────────────────────────────────────────────────────────────
 	addr := fmt.Sprintf(":%s", cfg.Port)
 	srv := &http.Server{
 		Addr:         addr,
@@ -94,7 +96,24 @@ func main() {
 		"rate_limit_rps", cfg.RateLimitRPS,
 	)
 
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatalf("server error: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server listener error", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	slog.Info("shutdown signal received, draining active connections...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("server forced to shutdown", "error", err)
 	}
+	slog.Info("server exited cleanly")
 }
