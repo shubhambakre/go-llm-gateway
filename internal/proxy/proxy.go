@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/shubhambakre/go-llm-gateway/internal/config"
@@ -22,52 +23,69 @@ type Proxy struct {
 	client   *http.Client
 }
 
-// New creates a Proxy with the given primary and optional fallback model.
+// New creates a Proxy with a default 30s upstream timeout.
 func New(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker) *Proxy {
+	return NewWithTimeout(primary, fallback, tracker, 30*time.Second)
+}
+
+// NewWithTimeout creates a Proxy with an explicit per-attempt upstream timeout.
+func NewWithTimeout(primary config.ModelConfig, fallback *config.ModelConfig, tracker *tracking.Tracker, timeout time.Duration) *Proxy {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
 	return &Proxy{
 		primary:  primary,
 		fallback: fallback,
 		tracker:  tracker,
 		client: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: timeout,
 		},
 	}
 }
 
-// ServeHTTP implements http.Handler — forwards the request, handles fallback on failure.
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// ServeHTTP implements http.Handler — forwards the request, failing over once on 5xx/timeout.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
 
 	// Rewrite the model field in the body to match the configured upstream model name.
-	body = rewriteModel(body, p.primary.Name)
+	primaryBody := rewriteModel(body, p.primary.Name)
+	failoverUsed := false
 
-	resp, upstreamName, err := p.forward(body, r, p.primary)
+	resp, upstreamName, err := p.forward(primaryBody, r, p.primary)
 	if err != nil && p.fallback != nil {
+		failoverUsed = true
 		slog.Warn("primary model failed, trying fallback",
 			"primary", p.primary.Name,
 			"fallback", p.fallback.Name,
 			"error", err,
 		)
-		body = rewriteModel(body, p.fallback.Name)
-		resp, upstreamName, err = p.forward(body, r, *p.fallback)
+		fallbackBody := rewriteModel(body, p.fallback.Name)
+		resp, upstreamName, err = p.forward(fallbackBody, r, *p.fallback)
 	}
 	if err != nil {
 		slog.Error("all upstreams failed", "error", err)
-		http.Error(w,
-			fmt.Sprintf(`{"error":"upstream error: %s"}`, err.Error()),
-			http.StatusBadGateway,
-		)
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("upstream error: %s", err.Error()))
 		return
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to read upstream response")
+		return
+	}
 
-	// Track token usage from the response
+	// Track token usage from the response.
 	var usage struct {
 		Usage *struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -81,14 +99,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.tracker.Record(upstreamName, 0, 0, isError)
 	}
 
-	// Forward upstream headers and body back to the client
+	// Forward upstream headers cleanly (skip Content-Length so net/http writes exact byte length).
 	for k, vs := range resp.Header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
+	w.Header().Set("X-Gateway-Upstream", upstreamName)
+	if failoverUsed {
+		w.Header().Set("X-Gateway-Failover", "true")
+	} else {
+		w.Header().Set("X-Gateway-Failover", "false")
+	}
 	w.WriteHeader(resp.StatusCode)
-	w.Write(respBody)
+	_, _ = w.Write(respBody)
 }
 
 // forward sends body to the given model's upstream endpoint.
@@ -96,15 +123,18 @@ func (p *Proxy) forward(body []byte, origReq *http.Request, model config.ModelCo
 	url := model.BaseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(origReq.Context(), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, "", err
+		return nil, model.Name, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+model.APIKey)
 
-	// Forward caller-supplied headers (e.g. trace IDs) except Authorization
+	// Forward caller-supplied headers (e.g. trace IDs) while avoiding duplicates/conflicts.
 	for k, vs := range origReq.Header {
-		if k == "Authorization" {
+		if strings.EqualFold(k, "Authorization") ||
+			strings.EqualFold(k, "Content-Type") ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Host") {
 			continue
 		}
 		for _, v := range vs {

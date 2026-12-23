@@ -49,7 +49,7 @@ func main() {
 	rateLimiter := middleware.NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// ── Proxy ─────────────────────────────────────────────────────────────────
-	llmProxy := proxy.New(cfg.Primary, cfg.Fallback, tracker)
+	llmProxy := proxy.NewWithTimeout(cfg.Primary, cfg.Fallback, tracker, cfg.UpstreamTimeout)
 
 	// ── Routes ────────────────────────────────────────────────────────────────
 	mux := http.NewServeMux()

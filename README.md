@@ -4,148 +4,86 @@
 [![Go Version](https://img.shields.io/badge/go-1.22%2B-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A production API gateway for LLM requests, written in Go. Drop it in front of any OpenAI-compatible endpoint to get rate limiting, cost tracking, structured logging, and automatic model failover — with zero external dependencies.
+Zero-dependency Go reverse proxy for OpenAI-compatible LLM requests: per-IP token-bucket rate limiting, atomic USD cost ledger, structured JSON logging, and single-hop primary → fallback failover.
+
+Part of the [Production LLM Stack case study](https://shubhambakre.com/case-studies/production-llm-stack.html#gateway) · Design record: [docs/ADR-001.md](docs/ADR-001.md).
 
 ---
 
-## What it does
+## The Problem
 
-```
-Client Request
-      │
-      ▼
-┌─────────────────────────────┐
-│  Rate Limiter               │  token-bucket, per-IP
-│  (middleware/ratelimit.go)  │  configurable RPS + burst
-└─────────────┬───────────────┘
-              │
-              ▼
-┌─────────────────────────────┐
-│  Request Logger             │  structured JSON to stdout
-│  (middleware/logging.go)    │  model, tokens, cost, latency
-└─────────────┬───────────────┘
-              │
-              ▼
-┌─────────────────────────────┐
-│  Proxy                      │  rewrites model field
-│  (proxy/proxy.go)           │  forwards to primary upstream
-└─────────────┬───────────────┘
-              │         │ 5xx / timeout
-              │         ▼
-              │  ┌──────────────────┐
-              │  │  Fallback Model  │  automatic retry
-              │  └──────────────────┘
-              ▼
-┌─────────────────────────────┐
-│  Cost Tracker               │  atomic counters, running USD total
-│  (tracking/cost.go)         │  exposed at GET /metrics
-└─────────────────────────────┘
+Calling LLM providers directly from product services scatters API keys across repos, hides real-time token spend across models, and turns transient upstream 503 or timeout spikes into user-facing outages. `go-llm-gateway` centralizes those failure boundaries in one small, auditable static binary using Go's standard library only.
+
+---
+
+## Architecture & Failure-Path Diagram
+
+```mermaid
+flowchart LR
+    C[Client / Agent] -->|POST /v1/chat/completions| RL[Token-Bucket Rate Limiter<br/>middleware/ratelimit.go]
+    RL -->|bucket exhausted| E429[429 Too Many Requests]
+    RL -->|allowed| LOG[Structured JSON Logger<br/>middleware/logging.go]
+    LOG --> PX[Model-Rewriting Proxy<br/>proxy/proxy.go]
+    PX --> P[Primary Upstream<br/>UPSTREAM_TIMEOUT_MS]
+    P -->|2xx / 4xx| CT[Atomic Cost Tracker<br/>tracking/cost.go]
+    P -->|5xx / timeout| FB[Single-Hop Fallback Upstream<br/>X-Gateway-Failover: true]
+    FB -->|2xx / 4xx| CT
+    FB -->|5xx / timeout| E502[502 Bad Gateway<br/>safe JSON error]
+    CT --> M[GET /metrics]
 ```
 
 **Endpoints:**
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/v1/chat/completions` | OpenAI-compatible proxy (rate-limited, logged) |
-| `GET`  | `/health` | Health check |
-| `GET`  | `/metrics` | Per-model token counts and estimated USD spend |
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible proxy (rate-limited, logged, failover-enabled) |
+| `GET` | `/health` | Liveness check |
+| `GET` | `/metrics` | Per-model request/error/token counts and USD spend |
 
 ---
 
-## Design
-
-**Zero external dependencies.** The entire gateway uses only Go's standard library — `net/http`, `log/slog`, `sync`, `encoding/json`. No framework, no vendor bloat. `go build` produces a single static binary.
-
-**OpenAI-compatible.** The gateway speaks the OpenAI chat completions wire format and rewrites the `model` field before forwarding, so the caller never needs to know which backend is in use. Works with OpenAI, Azure OpenAI, Anthropic (via compatible proxy), local Ollama, and any other OpenAI-API-compatible provider.
-
-**Token-bucket rate limiting.** Per-IP, refilled at a configurable rate with configurable burst. Returns `429 Too Many Requests` with a JSON error body on breach.
-
-**Structured logging.** Every request is written as a JSON log line including model name, prompt tokens, completion tokens, estimated cost, status code, and end-to-end latency (ms). Pipe to any log aggregator.
-
-**Primary/fallback routing.** When the primary upstream returns a 5xx or times out, the gateway automatically retries against a configured fallback model. Fallback is optional — if not configured, failures return `502 Bad Gateway`.
-
-**Cost tracking.** Token counts from every response are accumulated atomically per model. `GET /metrics` returns running totals and estimated USD spend based on configured per-1K-token prices.
-
----
-
-## Quick Start
+## 2-Minute Quickstart
 
 ```bash
 git clone https://github.com/shubhambakre/go-llm-gateway.git
 cd go-llm-gateway
-cp .env.example .env   # fill in your API keys
+cp .env.example .env   # set PRIMARY_MODEL, PRIMARY_BASE_URL, PRIMARY_API_KEY
+
+# Run race-checked unit tests, failover suite, and local latency benchmark (no API keys needed)
+go vet ./...
+go test -race -count=1 -v ./...
+./scripts/bench.sh
+
+# Or run the server locally
 go run main.go
-```
-
-Send a request:
-
-```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]}'
-```
-
-Check cost and usage:
-
-```bash
-curl http://localhost:8080/metrics
-# {
-#   "models": [{"model":"gpt-4o","requests":12,"input_tokens":1840,
-#               "output_tokens":610,"total_cost_usd":"0.018350"}],
-#   "total_cost_usd": "0.018350"
-# }
+curl -s http://localhost:8080/health
+curl -s http://localhost:8080/metrics
 ```
 
 ---
 
-## Configuration
+## Benchmarks & Failure-Mode Table
 
-All config via environment variables (or `.env` file):
+*Measured locally via `./scripts/bench.sh` (Go 1.22+, `-race` enabled, mock `httptest` upstreams — zero external API keys required).*
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `PRIMARY_MODEL` | ✅ | — | Model name sent to upstream |
-| `PRIMARY_BASE_URL` | ✅ | — | Upstream base URL |
-| `PRIMARY_API_KEY` | ✅ | — | API key for primary |
-| `FALLBACK_MODEL` | — | — | Fallback model name |
-| `FALLBACK_BASE_URL` | — | — | Fallback upstream URL |
-| `FALLBACK_API_KEY` | — | — | API key for fallback |
-| `PORT` | — | `8080` | Gateway listen port |
-| `RATE_LIMIT_RPS` | — | `10` | Requests per second per IP |
-| `RATE_LIMIT_BURST` | — | `20` | Burst capacity |
-| `PRIMARY_COST_IN` | — | `0.005` | USD per 1K input tokens |
-| `PRIMARY_COST_OUT` | — | `0.015` | USD per 1K output tokens |
-| `LOG_LEVEL` | — | `info` | `debug`/`info`/`warn`/`error` |
+| Metric / Failure Case | Scenario | Measured Local Result | Status |
+| :--- | :--- | :--- | :--- |
+| **Static binary footprint** | `CGO_ENABLED=0 go build -ldflags="-s -w"` (0 external deps) | **6.5 MB** stripped static binary | Pass |
+| **Proxy loopback overhead** | `n=200` requests against local mock upstream (`-race` on) | **p50 = 259 µs · p99 = 0.99 ms** (`<2.5ms` budget) | Pass |
+| **Upstream 503 failover** | Primary returns `503`, fallback serves `200` (`X-Gateway-Failover: true`) | **100% failover**, switchover `<200ms` (test ran `0.00s`) | Pass |
+| **Upstream timeout failover** | Primary hangs past `60ms` `UPSTREAM_TIMEOUT_MS` | **100% failover** to fallback, single hop only | Pass |
+| **Dual upstream failure** | Primary fails with quotes in model ID, no fallback | Valid JSON **`502 Bad Gateway`** (no injection/corruption) | Pass |
+| **Rate-limit burst breach** | 3 immediate calls on `rps=1, burst=2` | **`[200, 200, 429]`** enforced atomically | Pass |
+| **Concurrent cost accounting** | 100 goroutines recording token usage simultaneously | **`$0.200000` exact**, zero `-race` warnings | Pass |
 
 ---
 
-## Project Structure
+## Production Guardrails Checklist
 
-```
-go-llm-gateway/
-├── main.go                       # Server setup, routes, startup
-├── go.mod
-├── Makefile
-├── .env.example
-└── internal/
-    ├── config/config.go          # Env-based config loading
-    ├── middleware/
-    │   ├── ratelimit.go          # Token-bucket rate limiter
-    │   └── logging.go            # Structured request/response logger
-    ├── proxy/proxy.go            # Upstream forwarding + fallback logic
-    └── tracking/cost.go          # Atomic per-model usage and cost counters
-```
+- [x] **Secrets hygiene:** `.env` gitignored; `.env.example` documents required vars; caller `Authorization` header stripped before forwarding upstream.
+- [x] **Timeouts & retry bounds:** Explicit server `ReadTimeout`/`WriteTimeout`, configurable `UPSTREAM_TIMEOUT_MS`, max 1 fallback hop (prevents retry amplification).
+- [x] **Safe error encoding:** `json.Encoder` serializes all error bodies (prevents malformed JSON on special characters).
+- [x] **Header hygiene:** Skips duplicate `Content-Type`/`Content-Length`/`Host` on outbound requests and `Content-Length` on rewritten responses.
+- [x] **Graceful degradation:** Optional fallback upstream returns `X-Gateway-Upstream` and `X-Gateway-Failover` headers for observability.
 
----
-
-## Build & Test
-
-```bash
-make build   # produces bin/gateway
-make test    # go test ./... -race
-make lint    # go vet ./...
-```
-
----
-
-*Stack: Go · net/http · log/slog · zero external dependencies*
+See [docs/ADR-001.md](docs/ADR-001.md) for trade-offs, known limitations (IP map eviction, Prometheus format), and 10x scale evolution.

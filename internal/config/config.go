@@ -32,6 +32,7 @@ type Config struct {
 	// Rate limiting (token bucket)
 	RateLimitRPS    int // requests per second
 	RateLimitBurst  int // burst capacity
+	UpstreamTimeout time.Duration
 
 	// Logging
 	LogLevel string // "debug" | "info" | "warn" | "error"
@@ -67,12 +68,13 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Port:           getEnv("PORT", "8080"),
-		ReadTimeout:    30 * time.Second,
-		WriteTimeout:   120 * time.Second,
-		RateLimitRPS:   getEnvInt("RATE_LIMIT_RPS", 10),
-		RateLimitBurst: getEnvInt("RATE_LIMIT_BURST", 20),
-		LogLevel:       strings.ToLower(getEnv("LOG_LEVEL", "info")),
+		Port:            getEnv("PORT", "8080"),
+		ReadTimeout:     30 * time.Second,
+		WriteTimeout:    120 * time.Second,
+		RateLimitRPS:    getEnvInt("RATE_LIMIT_RPS", 10),
+		RateLimitBurst:  getEnvInt("RATE_LIMIT_BURST", 20),
+		UpstreamTimeout: time.Duration(getEnvInt("UPSTREAM_TIMEOUT_MS", 30000)) * time.Millisecond,
+		LogLevel:        strings.ToLower(getEnv("LOG_LEVEL", "info")),
 		LogFile:        os.Getenv("LOG_FILE"),
 		Primary: ModelConfig{
 			Name:         primaryName,
